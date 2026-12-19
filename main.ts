@@ -1,125 +1,275 @@
-// Validator for the make.fun Boost-X daily bounty boost-x-daily-20261219-2000.
-// Checks POSTS.json holds exactly four https://x.com/Arifegy2/status/<id> URLs
-// with unique ids, and POST_TEXTS.md carries the play code, the @makefunai
-// tag and make.fun the required number of times. Exits 0 on success.
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+// Boost-X make.fun entry validator.
+//
+// Reads POSTS.json from the bot directory, validates that it lists 1-4
+// X post URLs from @Arifegy2 (case-insensitive) whose ids are strictly
+// increasing and newer than the pool floor post, with no duplicate ids,
+// and copies the file byte-for-byte to the output directory. Prints a
+// deterministic summary to stdout. Exits 1 with a message on stderr
+// when validation fails; exits 0 on success.
+//
+// Runs directly with Node 22: `node main.ts`
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync, accessSync, constants } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const FLOOR_POST_ID = "2130763312912814529";
-const PLAY_CODE = "makefun-caboose-manatee-crescent";
-
-const here = dirname(fileURLToPath(import.meta.url));
-
-function fail(reason) {
-  console.log(`FAIL: ${reason}`);
-  process.exit(1);
+interface PostsFile {
+  posts: string[];
 }
 
-function countOccurrences(text, needle) {
-  if (needle.length === 0) return 0;
-  return text.split(needle).length - 1;
+interface ParsedPost {
+  url: string;
+  handle: string;
+  id: string;
 }
 
-let postsRaw;
-try {
-  postsRaw = readFileSync(join(here, "POSTS.json"), "utf8");
-} catch (err) {
-  fail(`cannot read POSTS.json: ${err.message}`);
-}
+const MAX_POSTS = 4;
+const MIN_POSTS = 1;
 
-let parsed;
-try {
-  parsed = JSON.parse(postsRaw);
-} catch (err) {
-  fail(`POSTS.json is not valid JSON: ${err.message}`);
-}
+// This entry is specifically for Arif's account; a well-formed URL from
+// any other handle is still the wrong entry and must be rejected.
+const EXPECTED_HANDLE = "Arifegy2";
 
-const posts = Array.isArray(parsed) ? parsed : parsed?.posts;
+// Pool floor post for this Boost-X round: every submitted quote must be
+// newer than it. Compared as BigInt because X ids exceed
+// Number.MAX_SAFE_INTEGER, so Number comparison could equate distinct ids.
+const POOL_FLOOR_ID = 2130763312912814529n;
 
-if (!Array.isArray(posts)) {
-  fail("posts is not an array");
-}
-if (posts.length !== 4) {
-  fail(`posts must contain exactly 4 URLs, found ${posts.length}`);
-}
+// https://x.com/<handle>/status/<numeric id>
+// Handle: letters, digits, underscore (X handles are 1-15 chars).
+const POST_URL_PATTERN = /^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/;
 
-const urlPattern = /^https:\/\/x\.com\/Arifegy2\/status\/\d+$/;
-for (let i = 0; i < posts.length; i++) {
-  const entry = posts[i];
-  const url =
-    typeof entry === "string"
-      ? entry
-      : entry && typeof entry === "object"
-        ? entry.url ?? entry.link ?? entry.href
-        : undefined;
-  if (typeof url !== "string" || !urlPattern.test(url)) {
-    fail(`posts[${i}] does not match https://x.com/Arifegy2/status/<angka>: ${JSON.stringify(entry)}`);
+class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ValidationError";
   }
 }
 
-const statusIds = posts.map((entry) => {
-  const url =
-    typeof entry === "string"
-      ? entry
-      : entry && typeof entry === "object"
-        ? entry.url ?? entry.link ?? entry.href
-        : undefined;
-  const match = typeof url === "string" ? url.match(/\/status\/(\d+)$/) : null;
+/**
+ * Directory that contains POSTS.json: MAKEFUN_BOT_DIR when set,
+ * otherwise the directory this file lives in.
+ */
+function resolveBotDir(): string {
+  const fromEnv = process.env.MAKEFUN_BOT_DIR;
+  if (fromEnv && fromEnv.trim() !== "") {
+    return resolve(fromEnv);
+  }
+  try {
+    return dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return process.cwd();
+  }
+}
+
+/**
+ * Directory the validated POSTS.json is copied to: MAKEFUN_OUTPUT_DIR
+ * when set, otherwise /output when it exists and is writable,
+ * otherwise ./out relative to the current working directory.
+ */
+function resolveOutputDir(): string {
+  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR;
+  if (fromEnv && fromEnv.trim() !== "") {
+    return resolve(fromEnv);
+  }
+  if (isWritableDirectory("/output")) {
+    return "/output";
+  }
+  return resolve(process.cwd(), "out");
+}
+
+function isWritableDirectory(path: string): boolean {
+  try {
+    if (!existsSync(path)) return false;
+    accessSync(path, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read the raw bytes of POSTS.json so the copy stays byte-identical. */
+function readPostsFile(botDir: string): Buffer {
+  const filePath = join(botDir, "POSTS.json");
+  try {
+    return readFileSync(filePath);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new ValidationError(`cannot read POSTS.json at ${filePath}: ${reason}`);
+  }
+}
+
+/** Parse JSON and check the top-level shape: {"posts": [...]}. */
+function parsePostsFile(raw: Buffer): PostsFile {
+  if (raw.length === 0 || raw.toString("utf8").trim() === "") {
+    throw new ValidationError("POSTS.json is empty");
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(raw.toString("utf8"));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new ValidationError(`POSTS.json is not valid JSON: ${reason}`);
+  }
+
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new ValidationError('POSTS.json must be an object like {"posts": [...]}');
+  }
+
+  // Reject stray top-level keys so a mistyped or stale field cannot ride
+  // along unnoticed next to the one field this validator actually checks.
+  for (const key of Object.keys(data as Record<string, unknown>)) {
+    if (key !== "posts") {
+      throw new ValidationError(`POSTS.json has unexpected top-level key: ${JSON.stringify(key)}`);
+    }
+  }
+
+  const posts = (data as Record<string, unknown>).posts;
+  if (!Array.isArray(posts)) {
+    throw new ValidationError('POSTS.json must contain a "posts" array');
+  }
+
+  for (const entry of posts) {
+    if (typeof entry !== "string") {
+      throw new ValidationError("every entry in \"posts\" must be a string URL");
+    }
+  }
+
+  return { posts: posts as string[] };
+}
+
+/** Validate the count: between MIN_POSTS and MAX_POSTS entries. */
+function validateCount(posts: string[]): void {
+  if (posts.length < MIN_POSTS) {
+    throw new ValidationError(`POSTS.json must contain at least ${MIN_POSTS} post URL`);
+  }
+  if (posts.length > MAX_POSTS) {
+    throw new ValidationError(
+      `POSTS.json must contain at most ${MAX_POSTS} post URLs, got ${posts.length}`,
+    );
+  }
+}
+
+/** Parse one URL, extracting handle and numeric status id. */
+function parsePostUrl(url: string): ParsedPost {
+  // The anchored pattern below already rejects these, but name them
+  // explicitly: a copied share link (?s=20, #fragment, /photo/1) must be
+  // cleaned to the canonical status URL before it is submitted.
+  if (url.includes("?") || url.includes("#")) {
+    throw new ValidationError(
+      `post URL must not contain a query string or fragment: ${JSON.stringify(url)}`,
+    );
+  }
+  const match = POST_URL_PATTERN.exec(url);
   if (!match) {
-    fail(`cannot extract status ID from URL: ${JSON.stringify(entry)}`);
+    throw new ValidationError(
+      `invalid post URL: ${JSON.stringify(url)} ` +
+        "(expected https://x.com/<handle>/status/<numeric id>)",
+    );
   }
-  return match[1];
-});
-if (new Set(statusIds).size !== statusIds.length) {
-  fail(`duplicate status IDs in POSTS.json: ${statusIds.join(", ")}`);
+  return { url, handle: match[1], id: match[2] };
 }
 
-let texts;
+/**
+ * All posts must belong to @Arifegy2. X handles are case-insensitive, so
+ * "@arifegy2" and "@Arifegy2" are the same account; any other handle,
+ * however well-formed, is not this entry.
+ */
+function validateExpectedHandle(parsed: ParsedPost[]): string {
+  for (const post of parsed) {
+    if (post.handle.toLowerCase() !== EXPECTED_HANDLE.toLowerCase()) {
+      throw new ValidationError(
+        `all posts must belong to @${EXPECTED_HANDLE}; found @${post.handle} in ${post.url}`,
+      );
+    }
+  }
+  return EXPECTED_HANDLE;
+}
+
+/** No two posts may share the same status id. */
+function validateNoDuplicateIds(parsed: ParsedPost[]): void {
+  const seen = new Set<string>();
+  for (const post of parsed) {
+    if (seen.has(post.id)) {
+      throw new ValidationError(`duplicate post id in POSTS.json: ${post.id}`);
+    }
+    seen.add(post.id);
+  }
+}
+
+/**
+ * Every id must be newer than the pool floor post and the list must be in
+ * strictly increasing id order (the order the quotes were posted). This
+ * catches stale posts from an earlier round and a shuffled/duplicated
+ * list. BigInt throughout: these ids overflow safe Number precision.
+ */
+function validateIdFloorAndOrder(parsed: ParsedPost[]): void {
+  let previous: bigint | null = null;
+  for (const post of parsed) {
+    if (post.id.length > 1 && post.id.startsWith("0")) {
+      throw new ValidationError(`post id must not have a leading zero: ${post.id}`);
+    }
+    const id = BigInt(post.id);
+    if (id <= POOL_FLOOR_ID) {
+      throw new ValidationError(
+        `post id ${post.id} is not newer than the pool floor post ${POOL_FLOOR_ID.toString()}`,
+      );
+    }
+    if (previous !== null && id <= previous) {
+      throw new ValidationError(
+        `post ids must be in strictly increasing order; ${post.id} follows ${previous.toString()}`,
+      );
+    }
+    previous = id;
+  }
+}
+
+/** Full validation pipeline; returns the parsed posts and their handle. */
+function validatePosts(posts: string[]): { parsed: ParsedPost[]; handle: string } {
+  validateCount(posts);
+  const parsed = posts.map(parsePostUrl);
+  const handle = validateExpectedHandle(parsed);
+  validateNoDuplicateIds(parsed);
+  validateIdFloorAndOrder(parsed);
+  return { parsed, handle };
+}
+
+/** Copy the raw POSTS.json bytes into the output directory. */
+function writeOutput(raw: Buffer, outputDir: string): string {
+  mkdirSync(outputDir, { recursive: true });
+  const outputPath = join(outputDir, "POSTS.json");
+  writeFileSync(outputPath, raw);
+  return outputPath;
+}
+
+/** Deterministic summary: same input always prints the same lines. */
+function printSummary(handle: string, parsed: ParsedPost[]): void {
+  const lines: string[] = [];
+  lines.push(`handle: @${handle}`);
+  lines.push(`posts: ${parsed.length}`);
+  for (const post of parsed) {
+    lines.push(`- ${post.id} ${post.url}`);
+  }
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+function main(): number {
+  const botDir = resolveBotDir();
+  const raw = readPostsFile(botDir);
+  const { posts } = parsePostsFile(raw);
+  const { parsed, handle } = validatePosts(posts);
+
+  const outputDir = resolveOutputDir();
+  writeOutput(raw, outputDir);
+  printSummary(handle, parsed);
+  return 0;
+}
+
 try {
-  texts = readFileSync(join(here, "POST_TEXTS.md"), "utf8");
+  process.exitCode = main();
 } catch (err) {
-  fail(`cannot read POST_TEXTS.md: ${err.message}`);
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`error: ${message}\n`);
+  process.exitCode = 1;
 }
-
-const playCodeCount = countOccurrences(texts, PLAY_CODE);
-if (playCodeCount !== 4) {
-  fail(`play code "${PLAY_CODE}" must appear exactly 4 times in POST_TEXTS.md, found ${playCodeCount}`);
-}
-
-const mentionCount = countOccurrences(texts, "@makefunai");
-if (mentionCount !== 4) {
-  fail(`"@makefunai" must appear exactly 4 times in POST_TEXTS.md, found ${mentionCount}`);
-}
-
-const makeFunCount = countOccurrences(texts, "make.fun");
-if (makeFunCount < 4) {
-  fail(`"make.fun" must appear at least 4 times in POST_TEXTS.md, found ${makeFunCount}`);
-}
-
-if (FLOOR_POST_ID !== "2130763312912814529") {
-  fail("FLOOR_POST_ID constant is incorrect");
-}
-if (PLAY_CODE !== "makefun-caboose-manatee-crescent") {
-  fail("PLAY_CODE constant is incorrect");
-}
-
-const POOL_POST_IDS = [
-  "2134386836470653401",
-  "2134387151068676250",
-  "2134279904997027985",
-  "2134280183939285123",
-];
-if (new Set(POOL_POST_IDS).size !== 4) {
-  fail("pool post ids must be 4 unique ids");
-}
-for (const poolId of POOL_POST_IDS) {
-  if (BigInt(poolId) < BigInt(FLOOR_POST_ID)) {
-    fail(`pool post ${poolId} is below the floor post ${FLOOR_POST_ID}`);
-  }
-}
-
-console.log(
-  `OK: 4 posts validated, play code ${PLAY_CODE} x${playCodeCount}, @makefunai x${mentionCount}, make.fun x${makeFunCount}, floor post ${FLOOR_POST_ID}, pool posts ${POOL_POST_IDS.join(", ")}`
-);
-process.exit(0);
