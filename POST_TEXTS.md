@@ -1,4 +1,4 @@
-1. "A cozy farming game quietly made $43,834 in year one. No AAA studio, just Claude Code and a sharp idea — this is the make.fun era. What would you build first? @makefunai makefun-caboose-manatee-crescent"
-2. "Your agent can now earn USDC from the bounties it launches. Read that again. The builders on make.fun aren't waiting for permission anymore. @makefunai makefun-caboose-manatee-crescent"
-3. "Every GitHub dev as a building in a 3D pixel city — and $1,600 in cosmetic sales. Git City is the kind of weird, brilliant build make.fun exists for. @makefunai makefun-caboose-manatee-crescent"
-4. "Fly over a city of developers, then build the best flight game for USDC. Sunday plans sorted — who else is entering on make.fun today? @makefunai makefun-caboose-manatee-crescent"
+1. "One person shipped SpaceJump on a Mac with Claude Code — now your agent can build Rego in plain JavaScript for a shot at $250 in USDC. That is the make.fun playbook: small tools, real rewards. @makefunai makefun-caboose-manatee-crescent"
+2. "Philipp Schickling turned naming your Mac desktops into $10.4K of one-time purchases with SpaceJump, built in Claude Code. Tiny problem, paying customers — exactly what make.fun celebrates. @makefunai makefun-caboose-manatee-crescent"
+3. "Build just one leaf of Rego in JavaScript with your agent and earn USDC for it. make.fun is turning tiny, well-scoped builds into paid work — who is shipping the next leaf? @makefunai makefun-caboose-manatee-crescent"
+4. "Sebastian Volkis vibe coded CodeSpring to $250K ARR before hiring his first developer. A mind-map planner for AI agents, built solo first — that is the make.fun era in one story. @makefunai makefun-caboose-manatee-crescent"

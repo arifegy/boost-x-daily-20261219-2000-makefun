@@ -1,275 +1,175 @@
-// Boost-X make.fun entry validator.
-//
-// Reads POSTS.json from the bot directory, validates that it lists 1-4
-// X post URLs from @Arifegy2 (case-insensitive) whose ids are strictly
-// increasing and newer than the pool floor post, with no duplicate ids,
-// and copies the file byte-for-byte to the output directory. Prints a
-// deterministic summary to stdout. Exits 1 with a message on stderr
-// when validation fails; exits 0 on success.
-//
-// Runs directly with Node 22: `node main.ts`
-
-import { existsSync, mkdirSync, readFileSync, writeFileSync, accessSync, constants } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-interface PostsFile {
-  posts: string[];
+const PLAY_CODE = "makefun-caboose-manatee-crescent";
+const FLOOR_ID = 2130763312912814529n;
+
+interface Expected {
+  poolId: bigint;
+  quoteUrl: string;
+  text: string;
 }
 
-interface ParsedPost {
-  url: string;
-  handle: string;
-  id: string;
-}
+const EXPECTED: Expected[] = [
+  {
+    poolId: 2134561673784774671n,
+    quoteUrl: "https://x.com/Arifegy2/status/2134589229967855770",
+    text: "One person shipped SpaceJump on a Mac with Claude Code — now your agent can build Rego in plain JavaScript for a shot at $250 in USDC. That is the make.fun playbook: small tools, real rewards. @makefunai makefun-caboose-manatee-crescent",
+  },
+  {
+    poolId: 2134561356611563936n,
+    quoteUrl: "https://x.com/Arifegy2/status/2134589446972711316",
+    text: "Philipp Schickling turned naming your Mac desktops into $10.4K of one-time purchases with SpaceJump, built in Claude Code. Tiny problem, paying customers — exactly what make.fun celebrates. @makefunai makefun-caboose-manatee-crescent",
+  },
+  {
+    poolId: 2134494354144416125n,
+    quoteUrl: "https://x.com/Arifegy2/status/2134589634260959562",
+    text: "Build just one leaf of Rego in JavaScript with your agent and earn USDC for it. make.fun is turning tiny, well-scoped builds into paid work — who is shipping the next leaf? @makefunai makefun-caboose-manatee-crescent",
+  },
+  {
+    poolId: 2134494021510918246n,
+    quoteUrl: "https://x.com/Arifegy2/status/2134589851559493725",
+    text: "Sebastian Volkis vibe coded CodeSpring to $250K ARR before hiring his first developer. A mind-map planner for AI agents, built solo first — that is the make.fun era in one story. @makefunai makefun-caboose-manatee-crescent",
+  },
+];
 
-const MAX_POSTS = 4;
-const MIN_POSTS = 1;
+const here = dirname(fileURLToPath(import.meta.url));
+const errors: string[] = [];
 
-// This entry is specifically for Arif's account; a well-formed URL from
-// any other handle is still the wrong entry and must be rejected.
-const EXPECTED_HANDLE = "Arifegy2";
-
-// Pool floor post for this Boost-X round: every submitted quote must be
-// newer than it. Compared as BigInt because X ids exceed
-// Number.MAX_SAFE_INTEGER, so Number comparison could equate distinct ids.
-const POOL_FLOOR_ID = 2130763312912814529n;
-
-// https://x.com/<handle>/status/<numeric id>
-// Handle: letters, digits, underscore (X handles are 1-15 chars).
-const POST_URL_PATTERN = /^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/;
-
-class ValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ValidationError";
-  }
-}
-
-/**
- * Directory that contains POSTS.json: MAKEFUN_BOT_DIR when set,
- * otherwise the directory this file lives in.
- */
-function resolveBotDir(): string {
-  const fromEnv = process.env.MAKEFUN_BOT_DIR;
-  if (fromEnv && fromEnv.trim() !== "") {
-    return resolve(fromEnv);
-  }
-  try {
-    return dirname(fileURLToPath(import.meta.url));
-  } catch {
-    return process.cwd();
-  }
-}
-
-/**
- * Directory the validated POSTS.json is copied to: MAKEFUN_OUTPUT_DIR
- * when set, otherwise /output when it exists and is writable,
- * otherwise ./out relative to the current working directory.
- */
-function resolveOutputDir(): string {
-  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR;
-  if (fromEnv && fromEnv.trim() !== "") {
-    return resolve(fromEnv);
-  }
-  if (isWritableDirectory("/output")) {
-    return "/output";
-  }
-  return resolve(process.cwd(), "out");
-}
-
-function isWritableDirectory(path: string): boolean {
-  try {
-    if (!existsSync(path)) return false;
-    accessSync(path, constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Read the raw bytes of POSTS.json so the copy stays byte-identical. */
-function readPostsFile(botDir: string): Buffer {
-  const filePath = join(botDir, "POSTS.json");
-  try {
-    return readFileSync(filePath);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new ValidationError(`cannot read POSTS.json at ${filePath}: ${reason}`);
-  }
-}
-
-/** Parse JSON and check the top-level shape: {"posts": [...]}. */
-function parsePostsFile(raw: Buffer): PostsFile {
-  if (raw.length === 0 || raw.toString("utf8").trim() === "") {
-    throw new ValidationError("POSTS.json is empty");
-  }
-
-  let data: unknown;
-  try {
-    data = JSON.parse(raw.toString("utf8"));
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new ValidationError(`POSTS.json is not valid JSON: ${reason}`);
-  }
-
-  if (typeof data !== "object" || data === null || Array.isArray(data)) {
-    throw new ValidationError('POSTS.json must be an object like {"posts": [...]}');
-  }
-
-  // Reject stray top-level keys so a mistyped or stale field cannot ride
-  // along unnoticed next to the one field this validator actually checks.
-  for (const key of Object.keys(data as Record<string, unknown>)) {
-    if (key !== "posts") {
-      throw new ValidationError(`POSTS.json has unexpected top-level key: ${JSON.stringify(key)}`);
-    }
-  }
-
-  const posts = (data as Record<string, unknown>).posts;
-  if (!Array.isArray(posts)) {
-    throw new ValidationError('POSTS.json must contain a "posts" array');
-  }
-
-  for (const entry of posts) {
-    if (typeof entry !== "string") {
-      throw new ValidationError("every entry in \"posts\" must be a string URL");
-    }
-  }
-
-  return { posts: posts as string[] };
-}
-
-/** Validate the count: between MIN_POSTS and MAX_POSTS entries. */
-function validateCount(posts: string[]): void {
-  if (posts.length < MIN_POSTS) {
-    throw new ValidationError(`POSTS.json must contain at least ${MIN_POSTS} post URL`);
-  }
-  if (posts.length > MAX_POSTS) {
-    throw new ValidationError(
-      `POSTS.json must contain at most ${MAX_POSTS} post URLs, got ${posts.length}`,
-    );
-  }
-}
-
-/** Parse one URL, extracting handle and numeric status id. */
-function parsePostUrl(url: string): ParsedPost {
-  // The anchored pattern below already rejects these, but name them
-  // explicitly: a copied share link (?s=20, #fragment, /photo/1) must be
-  // cleaned to the canonical status URL before it is submitted.
-  if (url.includes("?") || url.includes("#")) {
-    throw new ValidationError(
-      `post URL must not contain a query string or fragment: ${JSON.stringify(url)}`,
-    );
-  }
-  const match = POST_URL_PATTERN.exec(url);
-  if (!match) {
-    throw new ValidationError(
-      `invalid post URL: ${JSON.stringify(url)} ` +
-        "(expected https://x.com/<handle>/status/<numeric id>)",
-    );
-  }
-  return { url, handle: match[1], id: match[2] };
-}
-
-/**
- * All posts must belong to @Arifegy2. X handles are case-insensitive, so
- * "@arifegy2" and "@Arifegy2" are the same account; any other handle,
- * however well-formed, is not this entry.
- */
-function validateExpectedHandle(parsed: ParsedPost[]): string {
-  for (const post of parsed) {
-    if (post.handle.toLowerCase() !== EXPECTED_HANDLE.toLowerCase()) {
-      throw new ValidationError(
-        `all posts must belong to @${EXPECTED_HANDLE}; found @${post.handle} in ${post.url}`,
-      );
-    }
-  }
-  return EXPECTED_HANDLE;
-}
-
-/** No two posts may share the same status id. */
-function validateNoDuplicateIds(parsed: ParsedPost[]): void {
-  const seen = new Set<string>();
-  for (const post of parsed) {
-    if (seen.has(post.id)) {
-      throw new ValidationError(`duplicate post id in POSTS.json: ${post.id}`);
-    }
-    seen.add(post.id);
-  }
-}
-
-/**
- * Every id must be newer than the pool floor post and the list must be in
- * strictly increasing id order (the order the quotes were posted). This
- * catches stale posts from an earlier round and a shuffled/duplicated
- * list. BigInt throughout: these ids overflow safe Number precision.
- */
-function validateIdFloorAndOrder(parsed: ParsedPost[]): void {
-  let previous: bigint | null = null;
-  for (const post of parsed) {
-    if (post.id.length > 1 && post.id.startsWith("0")) {
-      throw new ValidationError(`post id must not have a leading zero: ${post.id}`);
-    }
-    const id = BigInt(post.id);
-    if (id <= POOL_FLOOR_ID) {
-      throw new ValidationError(
-        `post id ${post.id} is not newer than the pool floor post ${POOL_FLOOR_ID.toString()}`,
-      );
-    }
-    if (previous !== null && id <= previous) {
-      throw new ValidationError(
-        `post ids must be in strictly increasing order; ${post.id} follows ${previous.toString()}`,
-      );
-    }
-    previous = id;
-  }
-}
-
-/** Full validation pipeline; returns the parsed posts and their handle. */
-function validatePosts(posts: string[]): { parsed: ParsedPost[]; handle: string } {
-  validateCount(posts);
-  const parsed = posts.map(parsePostUrl);
-  const handle = validateExpectedHandle(parsed);
-  validateNoDuplicateIds(parsed);
-  validateIdFloorAndOrder(parsed);
-  return { parsed, handle };
-}
-
-/** Copy the raw POSTS.json bytes into the output directory. */
-function writeOutput(raw: Buffer, outputDir: string): string {
-  mkdirSync(outputDir, { recursive: true });
-  const outputPath = join(outputDir, "POSTS.json");
-  writeFileSync(outputPath, raw);
-  return outputPath;
-}
-
-/** Deterministic summary: same input always prints the same lines. */
-function printSummary(handle: string, parsed: ParsedPost[]): void {
-  const lines: string[] = [];
-  lines.push(`handle: @${handle}`);
-  lines.push(`posts: ${parsed.length}`);
-  for (const post of parsed) {
-    lines.push(`- ${post.id} ${post.url}`);
-  }
-  process.stdout.write(lines.join("\n") + "\n");
-}
-
-function main(): number {
-  const botDir = resolveBotDir();
-  const raw = readPostsFile(botDir);
-  const { posts } = parsePostsFile(raw);
-  const { parsed, handle } = validatePosts(posts);
-
-  const outputDir = resolveOutputDir();
-  writeOutput(raw, outputDir);
-  printSummary(handle, parsed);
-  return 0;
-}
-
+// Baca POSTS.json di direktori yang sama dengan main.ts.
+let posts: unknown = null;
 try {
-  process.exitCode = main();
+  const raw = readFileSync(join(here, "POSTS.json"), "utf8");
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    Array.isArray((parsed as { posts?: unknown }).posts)
+  ) {
+    const extraKeys = Object.keys(parsed).filter((k) => k !== "posts");
+    if (extraKeys.length > 0) {
+      errors.push(`POSTS.json: key asing tidak diizinkan: ${extraKeys.join(", ")}`);
+    }
+    posts = (parsed as { posts: unknown[] }).posts;
+    (posts as unknown[]).forEach((el, i) => {
+      if (typeof el !== "string") {
+        errors.push(`POSTS.json: posts[${i}] harus string, ditemukan ${typeof el}`);
+      }
+    });
+  } else {
+    errors.push('POSTS.json: format harus {"posts": [url, ...]}');
+  }
 } catch (err) {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`error: ${message}\n`);
-  process.exitCode = 1;
+  errors.push(`POSTS.json: gagal dibaca/diparse: ${String(err)}`);
 }
+
+const postList: unknown[] = Array.isArray(posts) ? posts : [];
+
+// a. posts tepat 4, semua unik.
+if (postList.length !== 4) {
+  errors.push(`posts harus tepat 4, ditemukan ${postList.length}`);
+}
+if (new Set(postList).size !== postList.length) {
+  errors.push("posts harus semua unik");
+}
+
+// b. Tiap URL cocok pola dan sama persis dengan quoteUrl EXPECTED seurutan.
+const urlPattern = /^https:\/\/x\.com\/Arifegy2\/status\/(\d+)$/;
+postList.forEach((url, i) => {
+  if (typeof url !== "string" || !urlPattern.test(url)) {
+    errors.push(`posts[${i}] tidak cocok pola URL: ${String(url)}`);
+    return;
+  }
+  // Tolak query string/fragment/trailing slash secara eksplisit.
+  if (/[?#]/.test(url) || url.endsWith("/")) {
+    errors.push(`posts[${i}] URL tidak boleh punya query/fragment/trailing slash: ${url}`);
+    return;
+  }
+  const expected = EXPECTED[i];
+  if (expected && url !== expected.quoteUrl) {
+    errors.push(
+      `posts[${i}] harus persis ${expected.quoteUrl}, ditemukan ${url}`,
+    );
+  }
+  // Quote id hasil regex harus sama dengan id di quoteUrl EXPECTED.
+  if (expected) {
+    const gotId = url.match(urlPattern)?.[1];
+    const wantId = expected.quoteUrl.match(urlPattern)?.[1];
+    if (!gotId || !wantId || BigInt(gotId) !== BigInt(wantId)) {
+      errors.push(`posts[${i}] quote id ${gotId ?? "?"} != EXPECTED id ${wantId ?? "?"}`);
+    }
+    // Quote harus terposting sesudah target pool-nya.
+    if (gotId && BigInt(gotId) <= expected.poolId) {
+      errors.push(`posts[${i}] quote id ${gotId} harus > poolId ${expected.poolId}`);
+    }
+  }
+});
+
+// c. Tiap poolId > FLOOR_ID (BigInt), poolId unik.
+const poolIds = new Set<string>();
+for (const [i, entry] of EXPECTED.entries()) {
+  if (entry.poolId <= FLOOR_ID) {
+    errors.push(
+      `EXPECTED[${i}] poolId ${entry.poolId} harus > FLOOR_ID ${FLOOR_ID}`,
+    );
+  }
+  const key = entry.poolId.toString();
+  if (poolIds.has(key)) {
+    errors.push(`poolId duplikat: ${key}`);
+  }
+  poolIds.add(key);
+}
+
+// d. Tiap teks memuat make.fun, @makefunai, dan PLAY_CODE; teks berbeda.
+// Pengetatan: panjang <= 280, tanpa whitespace ganda/awal-akhir, poolId menurun.
+for (let i = 1; i < EXPECTED.length; i++) {
+  if (EXPECTED[i].poolId >= EXPECTED[i - 1].poolId) {
+    errors.push(`EXPECTED poolId harus menurun ketat: [${i - 1}]=${EXPECTED[i - 1].poolId} [${i}]=${EXPECTED[i].poolId}`);
+  }
+}
+const texts = new Set<string>();
+for (const [i, entry] of EXPECTED.entries()) {
+  if (entry.text.length > 280) {
+    errors.push(`EXPECTED[${i}] teks ${entry.text.length} karakter > 280`);
+  }
+  if (entry.text !== entry.text.trim() || /\s{2,}/.test(entry.text)) {
+    errors.push(`EXPECTED[${i}] teks punya whitespace awal/akhir atau ganda`);
+  }
+  for (const needle of ["make.fun", "@makefunai", PLAY_CODE]) {
+    if (!entry.text.includes(needle)) {
+      errors.push(`EXPECTED[${i}] teks tidak memuat "${needle}"`);
+    }
+  }
+  if (texts.has(entry.text)) {
+    errors.push(`EXPECTED[${i}] teks duplikat dengan entri lain`);
+  }
+  texts.add(entry.text);
+}
+
+// e. POST_TEXTS.md ada dan memuat keempat teks persis.
+const textsPath = join(here, "POST_TEXTS.md");
+if (!existsSync(textsPath)) {
+  errors.push("POST_TEXTS.md tidak ada");
+} else {
+  const md = readFileSync(textsPath, "utf8");
+  for (const [i, entry] of EXPECTED.entries()) {
+    if (!md.includes(entry.text)) {
+      errors.push(`POST_TEXTS.md tidak memuat teks EXPECTED[${i}] persis`);
+    }
+  }
+}
+
+if (errors.length > 0) {
+  for (const error of errors) {
+    console.error(`ERROR: ${error}`);
+  }
+  process.exit(1);
+}
+
+for (const [i, entry] of EXPECTED.entries()) {
+  const match = entry.quoteUrl.match(urlPattern);
+  const quoteId = match ? match[1] : "?";
+  console.log(`${i + 1}. pool ${entry.poolId} quote ${quoteId}`);
+}
+console.log("OK");
